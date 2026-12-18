@@ -98,4 +98,4 @@ if (Test-Path -LiteralPath $sqliteNative) {
 }
 
 # Call PS2EXE (adjust icon path if needed)
-Invoke-PS2EXE $output (Join-Path $PSScriptRoot "ECHO.exe") -noConsole -noOutput -requireAdmin -icon (Join-Path $sourceDir "ECHOicon.ico") -title 'ECHO' -version '0.2.6.3' -product 'Evidence Handling & Processing Orchestrator'
+Invoke-PS2EXE $output (Join-Path $PSScriptRoot "ECHO.exe") -noConsole -noOutput -requireAdmin -icon (Join-Path $sourceDir "ECHOicon.ico") -title 'ECHO' -version '0.2.6.4' -product 'Evidence Handling & Processing Orchestrator'

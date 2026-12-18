@@ -5577,27 +5577,30 @@ $m365AzureLogsJobTimer.Add_Tick({
     Check-M365AzureLogsJobStatus
 })
 
-function Check-M365AzureLogsJobStatus {	
-    # Initialize the completed job count
-    $completedCount = 0
-	
-    foreach ($job in $Global:m365AzureLogsJobs) {
-        $updatedJob = Get-Job -Id $job.JobObject.Id		
-        if ($updatedJob.State -eq "Completed" -or $updatedJob.State -eq "Failed") {
-            Write-M365JobOutput -JobInfo $job -LogTarget "M365TextBox"
-            if (-not $job.DataAdded) {
-				$timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
-                Update-Log "Azure log collection finished: $($job.JobName) (status: $($updatedJob.State))" "M365TextBox"
-				Update-Log "Results in $($Global:CurrentCaseDirectory)\M365Evidence\AzureLogs" "M365TextBox"
-				Write-Host "$timestamp Azure log collection completed: $($job.JobName)"
-				$job.DataAdded = $true		
-            }
-			$completedCount++
+function Check-M365AzureLogsJobStatus {
+    foreach ($info in $Global:m365AzureLogsJobs) {
+        if ($info.DataAdded) { continue }
+        $job = $info.JobObject
+        # Snapshot state first so a finishing job gets one final drain.
+        $state = $job.State
+        foreach ($line in @(Receive-Job -Job $job -ErrorAction SilentlyContinue)) {
+            Update-Log ([string]$line) 'M365TextBox'
         }
-	}
-	
-    if ($completedCount -eq $Global:m365AzureLogsJobs.Count) {
-        Update-Log "All Azure Log Collection completed." "M365TextBox"
+        if ($state -notin @('Completed','Failed','Stopped')) { continue }
+        if ($state -eq 'Completed') {
+            Update-Log "Azure log collection completed. Results in $($info.OutputDirectory)" 'M365TextBox'
+        } else {
+            $reason = $job.ChildJobs[0].JobStateInfo.Reason
+            Update-Log "Azure log collection incomplete. $reason Check $($info.OutputDirectory) for partial results." 'M365TextBox'
+            if ("$reason" -match 'authentication expired|worker disconnected|connection timed out|Graph is not connected|Invalid URI') {
+                $Global:M365GraphConnected = $false
+                Set-M365GraphButtonStates -Enabled $false
+                Update-Log 'Use Connect Graph to start a fresh Graph session, then retry Azure Logs.' 'M365TextBox'
+            }
+        }
+        $info.DataAdded = $true
+    }
+    if (-not ($Global:m365AzureLogsJobs | Where-Object { !$_.DataAdded })) {
         $m365AzureLogsJobTimer.Stop()
     }
 }
@@ -5729,7 +5732,8 @@ function Get-M365PendingClientJobs {
                 continue
             }
 
-            if ($updatedJob.State -notin @('Completed', 'Failed', 'Stopped')) {
+            if ($updatedJob.State -notin @('Completed', 'Failed', 'Stopped') -or
+                ($jobInfo.Command -in @('CheckExchangeModule','InstallExchangeModule','Connect-Graph') -and !$jobInfo.Processed)) {
                 $pendingJobs += [PSCustomObject]@{
                     Id    = $updatedJob.Id
                     Name  = $jobInfo.JobName
@@ -5763,6 +5767,14 @@ function Test-M365CanStartRequest {
     $pendingSummary = ($pendingJobs | Select-Object -ExpandProperty Name) -join ', '
     Update-Log "Another Microsoft 365 collection is still running: $pendingSummary. Please let it finish before starting $RequestedAction." "M365TextBox"
     return $false
+}
+
+function Stop-M365GraphWorker {
+    if ($Global:M365GraphWorker) {
+        Remove-Job -Job $Global:M365GraphWorker -Force -ErrorAction SilentlyContinue
+        $Global:M365GraphWorker = $null
+    }
+    $Global:M365GraphConnected = $false
 }
 
 function Initialize-M365Worker {
@@ -5818,6 +5830,31 @@ function Check-M365ExchangeConnectionJobs {
         if (-not $info -or $info.Processed) { continue }
         $job = Get-Job -Id $info.JobObject.Id -ErrorAction SilentlyContinue
         if (-not $job) { continue }
+        if ($info.Command -in @('CheckExchangeModule','InstallExchangeModule')) {
+            if ($job.State -notin @('Completed','Failed','Stopped')) { continue }
+            $info.Processed = $true
+            try {
+                $version = Receive-Job -Job $job -ErrorAction Stop
+                if ($job.State -ne 'Completed') { throw "Module preparation ended with state $($job.State)." }
+                if ($info.Command -eq 'CheckExchangeModule' -and (-not $version -or ([version]$version -ge [version]'3.7.0' -and [version]$version -lt [version]'3.7.2'))) {
+                    $message = 'Exchange sign-in requires a compatible ExchangeOnlineManagement module. Install version 3.7.2 or later for this Windows user? Installation runs in the background and may take several minutes.'
+                    if ([System.Windows.MessageBox]::Show($message, 'Exchange Online sign-in', 'YesNo', 'Question') -eq 'Yes') {
+                        Start-M365ExchangeModuleJob -Install
+                    } else {
+                        Update-Log 'Exchange module installation canceled.' 'M365TextBox'
+                        $ConnectClientButton.IsEnabled = $true
+                    }
+                } else {
+                    if ($info.Command -eq 'InstallExchangeModule') { $Global:M365WorkerNeedsReset = $true }
+                    Update-Log "ExchangeOnlineManagement $version is ready." 'M365TextBox'
+                    Start-M365ExchangeSignIn
+                }
+            } catch {
+                Update-Log "Exchange preparation failed: $($_.Exception.Message)" 'M365TextBox'
+                $ConnectClientButton.IsEnabled = $true
+            }
+            continue
+        }
         foreach ($entry in @(Receive-Job -Job $job -ErrorAction SilentlyContinue)) {
             $info.Output += [string]$entry
             Update-Log ([string]$entry) 'M365TextBox'
@@ -5836,10 +5873,14 @@ function Check-M365ExchangeConnectionJobs {
             $Global:M365ExchangeConnected = $response -match '^Connected to Exchange Online'
             Set-M365ExchangeButtonStates -Enabled $Global:M365ExchangeConnected
             Set-M365GraphButtonStates -Enabled $Global:M365GraphConnected
-            if ($response -match 'aka\.ms/mysecurityinfo') { Open-M365DefaultBrowserUrl -Url 'https://aka.ms/mysecurityinfo' | Out-Null }
+            if ($response -match 'aka\.ms/mysecurityinfo') {
+                Open-M365SecurityInfoButton_Click
+            } elseif ($response -match 'cancelled|canceled|user_cancel') {
+                Update-Log 'If Microsoft requested security registration, click Connect Exchange and choose Yes to set it up in your browser first.' 'M365TextBox'
+            }
         }
         $ConnectClientButton.IsEnabled = $true
-        $TestClientConnectionButton.IsEnabled = $true
+        $TestClientConnectionButton.IsEnabled = $Global:M365ExchangeConnected
         $info.Processed = $true
     }
     if (@($Global:m365ExchangeConnectionJobs | Where-Object { -not $_.Processed }).Count -eq 0) {
@@ -5858,13 +5899,15 @@ $m365ExchangeConnectionJobTimer.Add_Tick({ Check-M365ExchangeConnectionJobs })
 $Global:m365GraphConnectionJobs = @()
 $m365GraphConnectionJobTimer = New-Object System.Windows.Forms.Timer
 $m365GraphConnectionJobTimer.Interval = 1000
-$m365GraphConnectionJobTimer.Add_Tick({
+$m365GraphConnectionJobTimer.Add_Tick({ Check-M365GraphConnectionJobs })
+
+function Check-M365GraphConnectionJobs {
     foreach ($jobInfo in @($Global:m365GraphConnectionJobs)) {
         if (-not $jobInfo -or $jobInfo.Processed) { continue }
-        $job = Get-Job -Id $jobInfo.JobObject.Id -ErrorAction SilentlyContinue
-        if (-not $job) { continue }
-
-        $newOutput = @(Receive-Job -Id $job.Id -ErrorAction SilentlyContinue)
+        $job = $jobInfo.JobObject
+        # Snapshot before draining so a job finishing during Receive-Job gets a final read.
+        $state = $job.State
+        $newOutput = @(Receive-Job -Job $job -ErrorAction SilentlyContinue)
         foreach ($entry in $newOutput) {
             $message = [string]$entry
             $jobInfo.Output += $message
@@ -5877,16 +5920,18 @@ $m365GraphConnectionJobTimer.Add_Tick({
             }
         }
 
-        if ($job.State -notin @('Completed', 'Failed', 'Stopped')) { continue }
+        if ($state -notin @('Completed', 'Failed', 'Stopped')) { continue }
 
         $response = @($jobInfo.Output) -join "`r`n"
-        if ($job.State -eq 'Completed' -and $response -match 'GRAPH_AUTH_SUCCESS\|(.+)') {
+        if ($state -eq 'Completed' -and $response -match 'GRAPH_AUTH_SUCCESS\|(.+)') {
             $Global:M365GraphConnected = $true
             Update-Log "Connected to Microsoft Graph as $($matches[1])." "M365TextBox"
             Update-Log "Graph-backed collections are ready." "M365TextBox"
         } else {
             $Global:M365GraphConnected = $false
-            if ([string]::IsNullOrWhiteSpace($response)) {
+            if ($response -match '(?s)GRAPH_AUTH_FAILED\|(.+)') {
+                $response = $matches[1]
+            } elseif ([string]::IsNullOrWhiteSpace($response)) {
                 $jobReason = $job.ChildJobs[0].JobStateInfo.Reason
                 $response = if ($jobReason) {
                     $jobReason.Message
@@ -5896,15 +5941,28 @@ $m365GraphConnectionJobTimer.Add_Tick({
             }
             Update-Log "Failed to connect to Microsoft Graph: $response" "M365TextBox"
         }
-        Set-M365GraphButtonStates -Enabled $Global:M365GraphConnected
-        $ConnectGraphButton.IsEnabled = $Global:M365ExchangeConnected
         $jobInfo.Processed = $true
+        Set-M365GraphButtonStates -Enabled $Global:M365GraphConnected
     }
 
     if (@($Global:m365GraphConnectionJobs | Where-Object { -not $_.Processed }).Count -eq 0) {
         $m365GraphConnectionJobTimer.Stop()
     }
-})
+}
+
+function Test-M365GraphSignInPending {
+    return (@($Global:m365GraphConnectionJobs | Where-Object { !$_.Processed }).Count -gt 0)
+}
+
+function Test-M365GraphSession {
+    # A click can arrive between the device-code job finishing and the next GUI tick.
+    if (Test-M365GraphSignInPending) { Check-M365GraphConnectionJobs }
+    if ($Global:M365GraphConnected -and $Global:M365GraphWorker.State -eq 'Running') {
+        return $true
+    }
+    $Global:M365GraphConnected = $false
+    return $false
+}
 
 $Global:m365UALParseJobs = @()
 $m365UALParseJobTimer = New-Object System.Windows.Forms.Timer
@@ -6167,7 +6225,7 @@ function Set-M365ExchangeButtonStates {
     }
 
     if ($ConnectGraphButton) {
-        $ConnectGraphButton.IsEnabled = $Enabled
+        $ConnectGraphButton.IsEnabled = $Enabled -and !(Test-M365GraphSignInPending)
     }
 }
 
@@ -6176,14 +6234,16 @@ function Set-M365GraphButtonStates {
         [bool]$Enabled
     )
 
+    $available = $Global:M365ExchangeConnected -and !(Test-M365GraphSignInPending)
     foreach ($control in @(
+        $ConnectGraphButton,
         $CollectAzureLogsButton,
         $CollectLastPasswordChangeButton
     )) {
         if ($control) {
             # The click handlers can initiate or retry Graph authentication.
             # Keep these controls available once the Exchange pipe is ready.
-            $control.IsEnabled = $Global:M365ExchangeConnected
+            $control.IsEnabled = $available
         }
     }
 }
@@ -6221,7 +6281,7 @@ function Open-M365DefaultBrowserUrl {
 
     try {
         Update-Log "Opening $Url in your default browser..." $LogTarget
-        Start-Process $Url | Out-Null
+        Start-Process -FilePath $Url -ErrorAction Stop | Out-Null
         return $true
     } catch {
         Update-Log "Failed to open $Url in the default browser: $($_.Exception.Message)" $LogTarget
@@ -6230,7 +6290,27 @@ function Open-M365DefaultBrowserUrl {
 }
 
 function Open-M365SecurityInfoButton_Click {
-    Open-M365DefaultBrowserUrl -Url "https://aka.ms/mysecurityinfo" | Out-Null
+    if (Open-M365DefaultBrowserUrl -Url "https://aka.ms/mysecurityinfo") {
+        Update-Log 'Complete security registration with the same Exchange account in your browser. Close any previous sign-in prompt, then click Connect Exchange again.' 'M365TextBox'
+    }
+}
+
+function Confirm-M365ExchangeRegistration {
+    # The 5.1 Exchange prompt cannot display some security registration pages.
+    # Complete enrollment before the worker starts its sign-in timeout.
+    $choice = [System.Windows.MessageBox]::Show(
+        $window,
+        "Do you need to set up security methods for this account?`r`n`r`nYes - Open Security Info in your default browser. Choose this if you saw 'Unsupported browser' or 'Keep your account secure'.`r`n`r`nNo - Go directly to Exchange sign-in.`r`n`r`nCancel - Stop connecting.",
+        'Exchange security setup', 'YesNoCancel', 'Question')
+    if ($choice -eq 'No') { return $true }
+    if ($choice -ne 'Yes') { return $false }
+
+    if (-not (Open-M365DefaultBrowserUrl -Url 'https://aka.ms/mysecurityinfo')) { return $false }
+    $result = [System.Windows.MessageBox]::Show(
+        $window,
+        "In your browser, verify that you are signed in with the Exchange account you want to use. Complete all required security setup.`r`n`r`nWhen setup is complete, click OK to start a separate Exchange sign-in. If you could not finish, click Cancel.",
+        'Finish security setup in your browser', 'OKCancel', 'Information')
+    return ($result -eq 'OK')
 }
 
 function ConnectClientButton_Click {
@@ -6238,51 +6318,54 @@ function ConnectClientButton_Click {
     if (-not (Test-M365CanStartRequest -RequestedAction "a new Microsoft 365 connection")) {
         return
     }
-    $Global:M365GraphConnected = $false
-    Set-M365GraphButtonStates -Enabled $false
-    $disconnectGraphCommand = Get-Command -Name Disconnect-MgGraph -ErrorAction SilentlyContinue
-    if ($disconnectGraphCommand) {
-        try {
-            Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null
-        } catch {
-        }
-    }
-    $ConnectClientButton.IsEnabled = $false 
-    # Required modules
-    $requiredModules = @("ExchangeOnlineManagement")
-    Update-Log "Preparing Exchange Online connection..." "M365TextBox"
-
-    # Check if the required modules are installed and construct the command string
-    foreach ($module in $requiredModules) {
-        if (!(Get-Module -ListAvailable -Name $module)) {
-            Update-Log "Required module '$module' is not installed." "M365TextBox"
-            # Prompt user to install the module
-            $message = "The module '$module' is required but not installed. Do you want to install it now? This is required for the connection."
-            $caption = "Module Installation Required"
-            $buttons = [System.Windows.MessageBoxButton]::YesNo
-            $icon = [System.Windows.MessageBoxImage]::Warning
-            $result = [System.Windows.MessageBox]::Show($message, $caption, $buttons, $icon)
-
-            if ($result -eq 'Yes') {
-                # Install the module
-                Update-Log "Installing module '$module'. This can take a little while and may appear idle during download/install." "M365TextBox"
-                Install-Module -Name $module -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
-                Update-Log "Module '$module' installed." "M365TextBox"
-            } else {
-                # If the user chooses not to install, log it and return
-                Update-Log "Module '$module' installation skipped by user." "M365TextBox"
-                return
-            }
-        } else {
-            Update-Log "Module '$module' is available." "M365TextBox"
-        }
-    }
-
+    $ConnectClientButton.IsEnabled = $false
     try {
+        if (-not (Confirm-M365ExchangeRegistration)) {
+            Update-Log 'Exchange sign-in was not started.' 'M365TextBox'
+            $ConnectClientButton.IsEnabled = $true
+            return
+        }
+        Start-M365ExchangeModuleJob
+    } catch {
+        Update-Log "Could not check the Exchange module: $($_.Exception.Message)" 'M365TextBox'
+        $ConnectClientButton.IsEnabled = $true
+    }
+}
+
+function Start-M365ExchangeModuleJob {
+    param([switch]$Install)
+    $command = if ($Install) { 'InstallExchangeModule' } else { 'CheckExchangeModule' }
+    if ($Install) {
+        Update-Log 'Installing ExchangeOnlineManagement in the background. This may take several minutes. Sign-in will start automatically.' 'M365TextBox'
+    } else {
+        Update-Log 'Checking ExchangeOnlineManagement in the background...' 'M365TextBox'
+    }
+    $job = Start-Job -ErrorAction Stop -ArgumentList $Install.IsPresent -ScriptBlock {
+        param($installRequested)
+        $ErrorActionPreference = 'Stop'
+        if ($installRequested) {
+            Install-Module -Name ExchangeOnlineManagement -MinimumVersion 3.7.2 -Scope CurrentUser -Force -AllowClobber | Out-Null
+        }
+        $module = Get-Module -ListAvailable -Name ExchangeOnlineManagement | Sort-Object Version -Descending | Select-Object -First 1
+        if ($installRequested -and (!$module -or $module.Version -lt [version]'3.7.2')) {
+            throw 'Could not find the updated ExchangeOnlineManagement module after installation.'
+        }
+        if ($module) { $module.Version.ToString() }
+    }
+    $Global:m365ExchangeConnectionJobs += @{
+        JobObject = $job; JobName = $command; Command = $command; Processed = $false
+    }
+    $m365ExchangeConnectionJobTimer.Start()
+}
+
+function Start-M365ExchangeSignIn {
+    try {
+        Stop-M365GraphWorker
+        Set-M365GraphButtonStates -Enabled $false
         Initialize-M365Worker
         $Global:M365ExchangeConnected = $false
         Set-M365ExchangeButtonStates -Enabled $false
-        Update-Log "Starting Exchange Online sign-in. Complete the Microsoft sign-in prompt; ECHO will remain responsive." "M365TextBox"
+        Update-Log 'Preparing authentication modules in the background. Sign in when the Exchange prompt opens.' 'M365TextBox'
         Start-M365ConnectionRequest -Command 'Connect-Client'
     } catch {
         Update-Log "Failed to start Exchange sign-in: $($_.Exception.Message)" "M365TextBox"
@@ -6296,6 +6379,14 @@ function ConnectGraphButton_Click {
         return
     }
 
+    if (Test-M365GraphSession) {
+        Update-Log 'Microsoft Graph is already connected. You can switch collection scopes without signing in again.' 'M365TextBox'
+        return
+    }
+    if (Test-M365GraphSignInPending) {
+        Update-Log 'Microsoft Graph sign-in is already in progress. Complete the existing prompt.' 'M365TextBox'
+        return
+    }
     if (-not (Test-M365CanStartRequest -RequestedAction "a Microsoft Graph connection")) {
         return
     }
@@ -6316,13 +6407,16 @@ function ConnectGraphButton_Click {
                 Update-Log "Microsoft.Graph installation completed." "M365TextBox"
             } else {
                 Update-Log "Module 'Microsoft.Graph' installation skipped by user." "M365TextBox"
+                Set-M365GraphButtonStates -Enabled $false
                 return
             }
         }
 
         Update-Log "Starting Microsoft Graph device-code sign-in..." "M365TextBox"
         Update-Log "ECHO will display the Microsoft sign-in code below and open the device-login page." "M365TextBox"
-        $pipeName = $Global:pipeName
+        Stop-M365GraphWorker
+        $pipeName = "$($Global:pipeName)_Graph"
+        $Global:M365GraphWorker = Start-NamedPipeServer -pipeName $pipeName -GraphOnly
         $job = Start-Job -ScriptBlock {
             param($pipeName)
             $pipeClient = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut)
@@ -6341,13 +6435,15 @@ function ConnectGraphButton_Click {
             } finally {
                 $pipeClient.Dispose()
             }
-        } -ArgumentList $pipeName
+        } -ArgumentList $pipeName -ErrorAction Stop
         $Global:m365GraphConnectionJobs += @{
+            Command = 'Connect-Graph'
             JobObject = $job
             JobName = "GraphConnection_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
             Processed = $false
             Output = @()
         }
+        Set-M365GraphButtonStates -Enabled $false
         $m365GraphConnectionJobTimer.Start()
         return
     } catch {
@@ -6360,12 +6456,12 @@ function ConnectGraphButton_Click {
 }
 
 function Start-NamedPipeServer {
-    param($pipeName)
+    param($pipeName, [switch]$GraphOnly)
     
     Write-Host "Starting Named Pipe Server..."
 
     $serverScriptBlock = {
-        param([string]$pipeName)
+        param([string]$pipeName, [bool]$GraphOnly)
 		$serverShouldRun = $true
 		$script:graphConnected = $false
 		$graphScopes = @(
@@ -6605,39 +6701,45 @@ function Start-NamedPipeServer {
 			}
 		}
 
-		function Ensure-GraphConnection {
-			$enableAutosaveCommand = Get-Command -Name Enable-MgContextAutosave -ErrorAction SilentlyContinue
-			if ($enableAutosaveCommand) {
-				try {
-					Enable-MgContextAutosave -Scope CurrentUser | Out-Null
-				} catch {
-				}
-			}
+        # Graph and Exchange ship incompatible MSAL assemblies on Windows PowerShell.
+        # Only request summaries cross the pipe. Graph exports stay in its own process.
+        function Invoke-EchoGraphWorker {
+            param([string]$Command)
+            $client = New-Object System.IO.Pipes.NamedPipeClientStream('.', "${pipeName}_Graph", [System.IO.Pipes.PipeDirection]::InOut)
+            try {
+                try { $client.Connect(1000) } catch {
+                    throw 'Microsoft Graph authentication expired or is unavailable. Use Connect Graph to reconnect.'
+                }
+                $request = New-Object System.IO.StreamWriter($client)
+                $reply = New-Object System.IO.StreamReader($client)
+                $request.WriteLine($Command)
+                $request.Flush()
+                while ($null -ne ($replyLine = $reply.ReadLine())) {
+                    if ($replyLine -eq 'END_OF_MESSAGE') { return }
+                    if ($replyLine -match '^(Error:|Error executing request:)') { throw $replyLine }
+                    $replyLine
+                }
+                throw 'Microsoft Graph worker disconnected. Use Connect Graph to reconnect.'
+            } finally { $client.Dispose() }
+        }
 
+		function Ensure-GraphConnection {
+            if (-not $GraphOnly) {
+                $status = Invoke-EchoGraphWorker 'Test-Graph'
+                if ($status -ne 'Ready') { throw 'Use Connect Graph to sign in again.' }
+                return $true
+            }
 			if ($script:graphConnected) {
 				try {
 					Get-MgOrganization -Top 1 -ErrorAction Stop | Out-Null
 					return $true
 				} catch {
-					$script:graphConnected = $false
-				}
-			}
-
-			$graphContext = $null
-			try {
-				$graphContext = Get-MgContext
-				if ($graphContext -and $graphContext.Account -and $graphContext.Scopes) {
-					try {
-						Get-MgOrganization -Top 1 -ErrorAction Stop | Out-Null
-						$script:graphConnected = $true
-						return $true
-					} catch {
-						if ($_.Exception.Message -notmatch "Authentication needed|Please call Connect-MgGraph|not authenticated") {
-							throw
-						}
+					if ($_.Exception.Message -match 'Invalid URI') {
+						$script:graphConnected = $false
+						throw "Invalid URI during the Graph organization check. Use Connect Graph to start a fresh session. $($_.Exception.GetBaseException().Message)"
 					}
+					throw
 				}
-			} catch {
 			}
 
 			throw 'Microsoft Graph authentication expired or is unavailable. Use Connect Graph and complete device-code sign-in again.'
@@ -6646,12 +6748,13 @@ function Start-NamedPipeServer {
 		function Connect-EchoGraph {
 			param($Writer)
 			try {
-				$disconnectGraphCommand = Get-Command -Name Disconnect-MgGraph -ErrorAction SilentlyContinue
-				if ($disconnectGraphCommand) {
-					Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null
-				}
-
-				Connect-MgGraph -Scopes $graphScopes -NoWelcome -ContextScope CurrentUser -UseDeviceCode -ErrorAction Stop 6>&1 |
+				Import-Module Microsoft.Graph.Authentication -Global -ErrorAction Stop
+			} catch {
+				$script:graphConnected = $false
+				return "GRAPH_AUTH_FAILED|Could not load Microsoft.Graph.Authentication. $($_.Exception.GetBaseException().Message) Restart ECHO after installing or updating Graph, then reconnect Exchange and Graph."
+			}
+			try {
+				Connect-MgGraph -Scopes $graphScopes -NoWelcome -ContextScope Process -UseDeviceCode -ErrorAction Stop 6>&1 |
 					ForEach-Object {
 						$message = [string]$_
 						foreach ($messageLine in ($message -split "(`r`n|`n|`r)")) {
@@ -6674,6 +6777,8 @@ function Start-NamedPipeServer {
 			param($LogEntry)
 
 			[PSCustomObject]@{
+				Id                     = $LogEntry.Id
+				SignInEventTypes       = (@($LogEntry.SignInEventTypes) -join ';')
 				CreatedDateTime        = $LogEntry.CreatedDateTime
 				UserDisplayName        = $LogEntry.UserDisplayName
 				UserPrincipalName      = $LogEntry.UserPrincipalName
@@ -6706,6 +6811,7 @@ function Start-NamedPipeServer {
 			}
 
 			[PSCustomObject]@{
+				Id                        = $LogEntry.Id
 				ActivityDateTime          = $LogEntry.ActivityDateTime
 				ActivityDisplayName       = $LogEntry.ActivityDisplayName
 				Category                  = $LogEntry.Category
@@ -6723,7 +6829,14 @@ function Start-NamedPipeServer {
         # Define embedded functions
         function Connect-Client {
             try {
-                Connect-ExchangeOnline -ShowBanner:$false -ErrorAction Stop | Out-Null
+                # Start-Job has no parent window for WAM. Older pre-WAM modules
+                # already use interactive authentication without this switch.
+                $exchangeCommand = Get-Command Connect-ExchangeOnline -ErrorAction Stop
+                $options = @{ ShowBanner = $false; ErrorAction = 'Stop' }
+                if ($exchangeCommand.Parameters.ContainsKey('DisableWAM')) {
+                    $options.DisableWAM = $true
+                }
+                Connect-ExchangeOnline @options | Out-Null
                 return "Connected to Exchange Online. Connect Graph separately when needed."
             } catch {
                 $message = $_.Exception.Message
@@ -6735,34 +6848,12 @@ function Start-NamedPipeServer {
         }
 
 		function Test-M365Connection {
-			try {
-				# Execute commands and collect responses
-				$graphResponse = try {
-					$graphContext = Get-MgContext
-					if ($graphContext -and $graphContext.Account) {
-						$tenant = Get-MgOrganization | Select-Object -First 1
-						"Connected to Microsoft Graph tenant: " + $tenant.DisplayName
-					} else {
-						"Microsoft Graph is not connected in the current user session"
-					}
-				} catch {
-					"Microsoft Graph is not connected in the current user session"
-				}
-				$exchangeResponse = try { $orgConfig = Get-OrganizationConfig; "Connected to Exchange Online tenant: " + $orgConfig.DisplayName } catch { "Not connected to Exchange Online" }
-				$auditLogResponse = try { $auditConfig = Get-AdminAuditLogConfig; if ($auditConfig.UnifiedAuditLogIngestionEnabled) { "Unified Audit Logs are enabled" } else { "Unified Audit Logs are not enabled" } } catch { "Failed to check Unified Audit Logs status" }
-				$graphContext = Get-MgContext
-				$permissionsResponse = if ($graphContext -and $graphContext.Scopes) {
-					"Granted Microsoft Graph scopes: " + (($graphContext.Scopes | Sort-Object -Unique) -join ", ")
-				} else {
-					"Microsoft Graph scopes could not be determined"
-				}
-		
-				# Combine all responses into a single string with newline characters
-				$fullResponse = ($graphResponse, $exchangeResponse, $auditLogResponse, $permissionsResponse) -join "`r`n"
-				return $fullResponse
-			} catch {
-				return "Failed to test connection: $($_.Exception.Message)"
-			}
+			$graphResponse = try {
+				(Invoke-EchoGraphWorker 'Graph-Status') -join "`r`n"
+			} catch { "Microsoft Graph is not connected. $($_.Exception.Message)" }
+			$exchangeResponse = try { $orgConfig = Get-OrganizationConfig; "Connected to Exchange Online tenant: " + $orgConfig.DisplayName } catch { "Not connected to Exchange Online" }
+			$auditLogResponse = try { $auditConfig = Get-AdminAuditLogConfig; if ($auditConfig.UnifiedAuditLogIngestionEnabled) { "Unified Audit Logs are enabled" } else { "Unified Audit Logs are not enabled" } } catch { "Failed to check Unified Audit Logs status" }
+			return ($graphResponse, $exchangeResponse, $auditLogResponse) -join "`r`n"
 		}
 
 		function Collect-Triage {
@@ -7116,82 +7207,394 @@ function Start-NamedPipeServer {
 			}
 		}
 
+		function Write-AzureProgress {
+			param($Report, [string]$Message)
+			if ($Report.ProgressWriter) {
+				$Report.ProgressWriter.WriteLine("$($Report.Label) | $Message | $($Report.Count) records written")
+			}
+		}
+
+		# Each runspace fetches exactly one page. The coordinator owns all cursors,
+		# duplicate checks and CSV writes, including when both requests finish together.
+		function Request-AzurePage {
+			param([string]$Uri)
+			$ErrorActionPreference = 'Stop'
+			$response = $null
+			try {
+				$response = Invoke-MgGraphRequest -Method GET -Uri $Uri -SkipHttpErrorCheck -OutputType HttpResponseMessage
+				$body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+				$status = [int]$response.StatusCode
+				if ($response.IsSuccessStatusCode) {
+					return @{ Status = $status; Page = ($body | ConvertFrom-Json) }
+				}
+				$after = $response.Headers.RetryAfter
+				$delay = if ($after.Date) { ($after.Date - [DateTimeOffset]::UtcNow).TotalSeconds } else { $after.Delta.TotalSeconds }
+				$message = try { ($body | ConvertFrom-Json).error.message } catch { $response.ReasonPhrase }
+				return @{ Status = $status; Delay = $delay; Message = "$status $message" }
+			} catch {
+				$errorResponse = $_.Exception.Response
+				return @{ Status = [int]$errorResponse.StatusCode; Delay = $errorResponse.Headers.RetryAfter.Delta.TotalSeconds; Message = $_.Exception.Message }
+			} finally {
+				if ($response) { $response.Dispose() }
+			}
+		}
+
+		function Start-AzurePage {
+			param($Report, $Task)
+			if (!$Task.Link) {
+				$from = $Task.Cursor.ToString('yyyy-MM-ddTHH:mm:ssZ', [cultureinfo]::InvariantCulture)
+				$to = $Task.To.ToString('yyyy-MM-ddTHH:mm:ssZ', [cultureinfo]::InvariantCulture)
+				$Task.Range = "$($Task.Category) $from to $to"
+				Write-AzureProgress $Report $Task.Range
+				if ($Report.Audit) {
+					$endpoint = 'https://graph.microsoft.com/v1.0/auditLogs/directoryAudits'
+					$query = "activityDateTime ge $from and activityDateTime le $to"
+				} else {
+					$endpoint = 'https://graph.microsoft.com/beta/auditLogs/signIns'
+					$query = "createdDateTime ge $from and createdDateTime lt $to"
+				}
+				if ($Task.Filter) { $query += " and $($Task.Filter)" }
+				$Task.Query = $query
+				$Task.Link = $endpoint + '?$top=1000&$filter=' + [Uri]::EscapeDataString($query)
+			}
+			$Task.Generation = $Report.Gate.Generation
+			if ($Report.Audit) { return }
+			$Task.Worker = [PowerShell]::Create()
+			$Task.Worker.RunspacePool = $Report.Pool
+			[void]$Task.Worker.AddScript(${function:Request-AzurePage}.ToString()).AddArgument($Task.Link)
+			$Task.Handle = $Task.Worker.BeginInvoke()
+		}
+
+		function Request-AzureAuditPage {
+			param($Report, $Task)
+			# Audits are serial. Use the original authenticated Graph runspace and
+			# its normal deserialized response instead of the parallel HTTP adapter.
+			try {
+				try {
+					$page = Invoke-MgGraphRequest -Method GET -Uri $Task.Link -ErrorAction Stop
+					return @{ Status = 200; Page = $page }
+				} catch {
+					if ($_.Exception.GetBaseException() -isnot [UriFormatException] -and $_.Exception.Message -notmatch 'Invalid URI') { throw }
+					$failure = $_.Exception.GetBaseException()
+					Write-AzureProgress $Report "Audit request failed in $($failure.TargetSite.DeclaringType.FullName). Retrying the same filter with the directory audit cmdlet"
+					# A continuation can fail after earlier pages were saved. Replay the
+					# exact range and user filter, retaining the report's set of IDs.
+					$batch = [Collections.Generic.List[object]]::new()
+					Get-MgAuditLogDirectoryAudit -Filter $Task.Query -All -ErrorAction Stop | ForEach-Object {
+						$batch.Add($_)
+						if ($batch.Count -ge 1000) {
+							Write-AzureRows $Report $Task $batch
+							$batch.Clear()
+						}
+					}
+					return @{ Status = 200; Page = @{ value = $batch } }
+				}
+			} catch {
+				$response = $_.Exception.Response
+				$status = [int]$response.StatusCode
+				if (!$status -and $_.Exception.Message -match '\b(429|503|408|504)\b') { $status = [int]$matches[1] }
+				$baseError = $_.Exception.GetBaseException()
+				return @{ Status = $status; Delay = $response.Headers.RetryAfter.Delta.TotalSeconds; Message = "$($_.Exception.Message) [$($baseError.TargetSite.DeclaringType.FullName).$($baseError.TargetSite.Name)]" }
+			}
+		}
+
+		function Write-AzureRows {
+			param($Report, $Task, $Entries)
+			$rows = @(foreach ($entry in $Entries) {
+				if (!$entry.id) { throw "Graph returned a record without an ID for $($Task.Range)." }
+				if (!$Task.Seen.Add([string]$entry.id)) { continue }
+				if ($Report.Audit) { Convert-GraphDirectoryAuditLog $entry }
+				else { Convert-GraphSignInLog $entry }
+			})
+			if ($rows.Count) {
+				if (!$Report.Stream) {
+					$file = [IO.File]::Open($Report.Partial, 'CreateNew', 'Write', 'Read')
+					$Report.Stream = [IO.StreamWriter]::new($file, [Text.Encoding]::UTF8)
+				}
+				$lines = @($rows | ConvertTo-Csv -NoTypeInformation)
+				$first = if ($Report.Count) { 1 } else { 0 }
+				for ($i = $first; $i -lt $lines.Count; $i++) { $Report.Stream.WriteLine($lines[$i]) }
+				$Report.Stream.Flush()
+				$Report.Count += $rows.Count
+				$Task.Records += $rows.Count
+				$Task.Total += $rows.Count
+				Write-AzureProgress $Report "$($Task.Range) saved page"
+			}
+		}
+
+		function Save-AzurePage {
+			param($Report, $Task, $Page)
+			if ($null -eq $Page.value) { throw "Graph returned no result collection for $($Task.Range)." }
+			Write-AzureRows $Report $Task $Page.value
+			[void]$Task.Links.Add($Task.Link)
+			$Task.Link = $Page.'@odata.nextLink'
+			if ($Task.Link -and $Task.Links.Contains($Task.Link)) {
+				throw "Graph repeated a page link for $($Task.Range). Collection is incomplete."
+			}
+		}
+
+		function Invoke-AzureDownloads {
+			param($Report, $Queries, [datetime]$Start, [datetime]$End)
+			$gate = $Report.Gate
+			$tasks = @(foreach ($query in $Queries) {
+				$to = if ($Report.Audit -or $Start.AddDays(7) -gt $End) { $End } else { $Start.AddDays(7) }
+				@{
+					Category = $query.Category; Filter = $query.Filter; Cursor = $Start; To = $to
+					Link = $null; Worker = $null; Retry = 0; Records = 0; Total = 0
+					Links = [Collections.Generic.HashSet[string]]::new()
+					Seen = if ($Report.Audit) { ,$Report.Seen } else { ,([Collections.Generic.HashSet[string]]::new()) }
+					Remaining = [Collections.Generic.Stack[datetime]]::new()
+				}
+			})
+			try {
+				while ($true) {
+					$pending = @($tasks | Where-Object { $_.Cursor -lt $End })
+					if (!$pending.Count) { break }
+					$active = @($pending | Where-Object { $_.Worker })
+					$finished = @($active | Where-Object { $_.Handle.IsCompleted })
+					if (!$finished.Count) {
+						$capacity = if ($Report.Audit) { 1 } else { $gate.Limit }
+						$wait = ($gate.Resume - [datetime]::UtcNow).TotalMilliseconds
+						if ($wait -gt 0) {
+							Start-Sleep -Milliseconds ([int][math]::Min(250.0, $wait + 1))
+							continue
+						}
+						# Retry throttled pages first, then the oldest outstanding dates.
+						$ready = @($pending | Where-Object { !$_.Worker } | Sort-Object @{Expression={$_.Retry};Descending=$true}, @{Expression={$_.Cursor}})
+						foreach ($task in $ready) {
+							if ($capacity -le $active.Count) { break }
+							Start-AzurePage $Report $task
+							$capacity--
+						}
+						if (!$Report.Audit) {
+							Start-Sleep -Milliseconds 30
+							continue
+						}
+						$finished = @($ready[0])
+					}
+					foreach ($task in $finished) {
+						if ($Report.Audit) {
+							$reply = Request-AzureAuditPage $Report $task
+						} else {
+							try {
+								$result = $task.Worker.EndInvoke($task.Handle)
+								if ($result.Count -ne 1) { throw "Graph worker returned no valid page. $($task.Worker.Streams.Error)" }
+								$reply = $result[0]
+							} finally {
+								$task.Worker.Dispose()
+								$task.Worker = $null
+							}
+						}
+						if ($reply.Status -in @(429,503)) {
+							$gate.Generation++
+							$gate.Limit = 1
+							$gate.Successes = 0
+							$task.Retry++
+							$delay = [math]::Ceiling([math]::Max([double]$reply.Delay, [math]::Pow(2,$task.Retry)))
+							$resume = [datetime]::UtcNow.AddSeconds($delay)
+							if ($resume -gt $gate.Resume) { $gate.Resume = $resume }
+							if ($task.Retry -gt 5) {
+								$gate.Exhausted = $true
+								throw "$($task.Range) still throttled after five retries. Collection is incomplete."
+							}
+							Write-AzureProgress $Report "Graph HTTP $($reply.Status). Pausing new requests until $($gate.Resume.ToString('u')). Retrying $($task.Category) page with one worker ($($task.Retry)/5)"
+							continue
+						}
+						$task.Retry = 0
+						if (!$reply.Page) {
+							$seconds = ($task.To - $task.Cursor).TotalSeconds
+							if ($seconds -le 3600 -or ($reply.Status -notin @(408,504) -and $reply.Message -notmatch 'timed?\s*out|TaskCanceled|task was canceled')) {
+								throw "$($task.Range) failed. $($reply.Message)"
+							}
+							# Preserve IDs already saved before a later page timed out.
+							$task.Remaining.Push($task.To)
+							$task.To = $task.Cursor.AddSeconds([math]::Floor($seconds / 2))
+							$task.Split = $true
+							$task.Link = $null
+							$task.Links.Clear()
+							Write-AzureProgress $Report "Timeout for $($task.Range). Retrying in smaller windows"
+							continue
+						}
+						Save-AzurePage $Report $task $reply.Page
+						# In-flight successes from before the pause do not count toward recovery.
+						if ($gate.Limit -eq 1 -and $task.Generation -eq $gate.Generation) {
+							$gate.Successes++
+							if ($gate.Successes -ge 3) {
+								$gate.Limit = 2
+								Write-AzureProgress $Report 'Three successful requests after throttling. Two sign-in workers available again'
+							}
+						}
+						if ($task.Link) { continue }
+						$task.Cursor = $task.To
+						$task.Links.Clear()
+						if ($task.Remaining.Count) {
+							$task.To = $task.Remaining.Pop()
+							continue
+						}
+						if ($task.Cursor -ge $End) { continue }
+						$days = if ($task.Split -or $task.Records -gt 10000) { 1 }
+							elseif ($task.Records -gt 2000) { 3 }
+							elseif ($task.Records -gt 500) { 7 }
+							else { 14 }
+						Write-AzureProgress $Report "$($task.Category) returned $($task.Records) unique records. Next window up to $days days"
+						$task.To = $task.Cursor.AddDays($days)
+						if ($task.To -gt $End) { $task.To = $End }
+						$task.Seen.Clear()
+						$task.Records = 0
+						$task.Split = $false
+					}
+				}
+				$total = ($tasks | ForEach-Object { $_.Total } | Measure-Object -Sum).Sum
+				if ($total -ne $Report.Count) { throw 'Page counts do not match the exported record count.' }
+			} finally {
+				foreach ($task in $tasks) {
+					if ($task.Worker) { $task.Worker.Dispose() }
+				}
+			}
+		}
+
+		function Export-AzureReport {
+			param($Report, [string]$Target, [datetime]$Start, [datetime]$End)
+			try {
+				try {
+					if ($Report.Audit) {
+						if ($Target) {
+							$user = Get-MgUser -UserId $Target -Property Id -ErrorAction Stop
+							if (!$user.Id) { throw "Cannot resolve $Target to an Entra user ID." }
+							$id = [guid]$user.Id
+							$queries = @(
+								@{ Category = 'Initiated by user'; Filter = "initiatedBy/user/id eq '$id'" }
+								@{ Category = 'Targeted user'; Filter = "targetResources/any(t:t/id eq '$id')" }
+							)
+						} else {
+							$queries = @(@{ Category = 'Directory audits'; Filter = '' })
+						}
+					} else {
+						$types = @('interactiveUser','nonInteractiveUser')
+						if (!$Target) { $types += 'servicePrincipal','managedIdentity' }
+						$queries = @(foreach ($type in $types) {
+							$filter = "signInEventTypes/any(t:t eq '$type')"
+							if ($Target) { $filter += " and userPrincipalName eq '$($Target.Replace("'", "''"))'" }
+							@{ Category = $type; Filter = $filter }
+						})
+					}
+					Invoke-AzureDownloads $Report $queries $Start $End
+				} finally {
+					if ($Report.Stream) { $Report.Stream.Dispose() }
+				}
+				if (!$Report.Count) {
+					$notice = "No records returned for $($Report.Label) from $($Start.ToString('u')) to $($End.ToString('u'))."
+					Write-M365CollectionNotice -Path ([IO.Path]::ChangeExtension($Report.Path, '.txt')) -Message $notice
+					return $notice
+				}
+				# Publish only a complete CSV. A transient scanner lock may delay the rename.
+				for ($attempt = 1; ; $attempt++) {
+					try {
+						[IO.File]::Move($Report.Partial, $Report.Path)
+						break
+					} catch [IO.IOException] {
+						if ($attempt -ge 4) { throw }
+						Start-Sleep -Seconds $attempt
+					}
+				}
+				return "Saved $($Report.Count) record(s) to $($Report.Path)"
+			} catch {
+				$message = "Azure export failed: $($Report.Label). $($_.Exception.Message)"
+				if ($Report.Stream) { $message += " Incomplete data retained at $($Report.Partial)." }
+				Write-M365CollectionNotice -Path "$($Report.Path).error.txt" -Message $message
+				return $message
+			}
+		}
+
 		function Collect-AzureLogs {
 			param(
-				[string]$Scope,  # "Entire Tenant" or "CustomUsers"
+				[string]$Scope,
 				[string]$currentcasedirectory,
-				[string]$usernamesFilePath = $null  # Optional parameter for path to usernames file
+				[string]$usernamesFilePath = $null,
+				$ProgressWriter = $null
 			)
 			
+			if (-not $GraphOnly) {
+				return ((Invoke-EchoGraphWorker "Collect-AzureLogs;$Scope;$currentcasedirectory;$usernamesFilePath") -join "`r`n")
+			}
 			# Create AzureLogs subdirectory under M365Evidence folder
 			$azureLogsPath = Join-Path $currentcasedirectory "M365Evidence\AzureLogs"
 			if (!(Test-Path $azureLogsPath)) {
 				New-Item -ItemType Directory -Path $azureLogsPath | Out-Null
 			}
 			$timestampFormat = (Get-Date).ToString("yyyyMMdd_HHmmss")
-			# Microsoft Entra activity reports retain at most 30 days for P1/P2
-			# tenants (and commonly 7 days for Free). Query only the supported
-			# activity window; this is separate from Purview UAL retention.
-			$entraActivityStart = (Get-Date).ToUniversalTime().AddDays(-30)
-			$entraActivityStartFilter = $entraActivityStart.ToString('yyyy-MM-ddTHH:mm:ssZ')
+			$entraActivityEnd = [datetime]::UtcNow
+			$entraActivityEnd = $entraActivityEnd.AddTicks(-($entraActivityEnd.Ticks % [timespan]::TicksPerSecond))
 			try {
 				Ensure-GraphConnection | Out-Null
 			} catch {
 				$errorMessage = "Microsoft Graph is not connected for Azure log collection: $($_.Exception.Message)"
 				Write-M365CollectionNotice -Path (Join-Path $azureLogsPath "$($timestampFormat)_AzureLogs_Error.txt") -Message $errorMessage
-				return $errorMessage
+				throw $errorMessage
 			}
 			
-			# Determine if we are filtering by specific users
-			$userPrincipalNames = if ($Scope -eq "CustomUsers" -and (Test-Path $usernamesFilePath)) {
-				Get-Content $usernamesFilePath
-			} else {
-				$null
+			# Assign the tenant array directly so PowerShell keeps its one null item.
+			$targets = @($null)
+			if ($Scope -in @('Custom Users', 'CustomUsers')) {
+				if (-not $usernamesFilePath -or -not (Test-Path -LiteralPath $usernamesFilePath -PathType Leaf)) {
+					throw 'Azure Logs requires a user list for Custom Users.'
+				}
+				$targets = @(Get-Content -LiteralPath $usernamesFilePath -ErrorAction Stop |
+					ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique)
+				if (!$targets.Count) { throw 'Azure Logs requires at least one user for Custom Users.' }
+			} elseif ($Scope -ne 'Entire Tenant') {
+				throw 'Select Entire Tenant or Custom Users for Azure Logs.'
 			}
 			
-			$messages = @("Requested Microsoft Entra activity logs from $($entraActivityStart.ToString('u')) through $((Get-Date).ToUniversalTime().ToString('u')).")
-
-			# Attempt to collect sign-in logs
+			# Entra Free retains seven days; P1/P2 retain 30. Inspect enabled service
+			# plans rather than assuming that an empty result means no license.
+			$retentionDays = 7
+			$messages = @()
 			try {
-				if ($userPrincipalNames) {
-					foreach ($userPrincipalName in $userPrincipalNames) {
-						$userPrincipalName = $userPrincipalName.Trim()
-						$escapedUserPrincipalName = $userPrincipalName -replace "'", "''"
-						$signInLogs = @(Get-MgAuditLogSignIn -All -Filter "createdDateTime ge $entraActivityStartFilter and userPrincipalName eq '$escapedUserPrincipalName'" -ErrorAction Stop)
-						$messages += Export-M365CollectionData -Data ($signInLogs | ForEach-Object { Convert-GraphSignInLog -LogEntry $_ }) -CsvPath (Join-Path $azureLogsPath "${timestampFormat}_$($userPrincipalName)_SignInLogs.csv") -EmptyMessage "No Entra sign-in logs were returned for $userPrincipalName. Sign-in logs require supported Entra roles and Microsoft Entra ID P1/P2 licensing."
+				$skus = @(Get-MgSubscribedSku -All -ErrorAction Stop)
+				if (@($skus | Where-Object { $_.CapabilityStatus -eq 'Enabled' -and @($_.ServicePlans | Where-Object { $_.ServicePlanName -in @('AAD_PREMIUM', 'AAD_PREMIUM_P2') -and $_.ProvisioningStatus -eq 'Success' }).Count -gt 0 }).Count -gt 0) {
+					$retentionDays = 30
+				}
+			} catch {
+				$retentionDays = 30
+				$messages += "Could not verify Entra licensing. Requesting up to 30 days to avoid omitting available logs. $($_.Exception.Message)"
+			}
+			$entraActivityStart = $entraActivityEnd.AddDays(-$retentionDays)
+			$summary = "Requested $Scope activity from $($entraActivityStart.ToString('u')) to $($entraActivityEnd.ToString('u')) ($retentionDays days)."
+			if ($ProgressWriter) { $ProgressWriter.WriteLine($summary) } else { $messages += $summary }
+
+			# Keep the Graph process context. Do not send credentials to child processes.
+			$gate = @{ Limit = 2; Generation = 0; Successes = 0; Resume = [datetime]::MinValue }
+			# Preserve the authenticated client across collections. The SDK can retry
+			# internally before the coordinator handles a surfaced 429 or 503.
+			$pool = [runspacefactory]::CreateRunspacePool(1, 2)
+			try {
+				$pool.Open()
+				foreach ($target in $targets) {
+					if ($gate.Exhausted) { break }
+					if ($target -and ($target.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $target -notmatch '^[^@\s]+@[^@\s]+$')) {
+						$messages += "Azure export failed: Invalid user principal name in the user list: $target"
+						continue
 					}
-				} else {
-					$signInLogs = @(Get-MgAuditLogSignIn -All -Filter "createdDateTime ge $entraActivityStartFilter" -ErrorAction Stop)
-					$messages += Export-M365CollectionData -Data ($signInLogs | ForEach-Object { Convert-GraphSignInLog -LogEntry $_ }) -CsvPath (Join-Path $azureLogsPath "$($timestampFormat)_AzureSignInLogs_Tenant.csv") -EmptyMessage "No Entra sign-in logs were returned for the tenant. Sign-in logs require Microsoft Entra ID P1/P2 and supported roles such as Reports Reader or Security Reader."
+					foreach ($audit in @($false, $true)) {
+						if ($gate.Exhausted) { break }
+						$kind = if ($audit) { 'AuditLogs' } else { 'SignInLogs' }
+						$name = if ($target) { "${timestampFormat}_${target}_$kind.csv" } else { "${timestampFormat}_Azure${kind}_Tenant.csv" }
+						$path = Join-Path $azureLogsPath $name
+						$report = @{
+							Pool = $pool; Gate = $gate
+							Audit = $audit; Path = $path; Partial = "$path.partial"
+							Label = "$(if ($target) { $target } else { $Scope }) $kind"
+							Stream = $null; Count = 0; ProgressWriter = $ProgressWriter
+							Seen = [Collections.Generic.HashSet[string]]::new()
+						}
+						$messages += Export-AzureReport $report $target $entraActivityStart $entraActivityEnd
+					}
 				}
-			} catch {
-				if ($_.Exception.Message -match "premium" -or $_.Exception.Message -match "license") {
-					$errorMessage = "Error: Tenant does not have a premium license required for sign-in logs."
-					Write-M365CollectionNotice -Path (Join-Path $azureLogsPath "$($timestampFormat)_AzureSignInLogs_Error.txt") -Message $errorMessage
-					$messages += $errorMessage
-				} elseif ($_.Exception.Message -match "Insufficient privileges" -or $_.Exception.Message -match "Authorization_RequestDenied") {
-					$errorMessage = "Error: Current account doesn't have the required Microsoft Entra role for sign-in logs. Reports Reader, Global Reader, Security Reader, Security Operator, or Security Administrator are typically required."
-					Write-M365CollectionNotice -Path (Join-Path $azureLogsPath "$($timestampFormat)_AzureSignInLogs_Error.txt") -Message $errorMessage
-					$messages += $errorMessage
-				} else {
-					$errorMessage = "Failed to collect Entra sign-in logs: $($_.Exception.Message)"
-					Write-M365CollectionNotice -Path (Join-Path $azureLogsPath "$($timestampFormat)_AzureSignInLogs_Error.txt") -Message $errorMessage
-					$messages += $errorMessage
-				}
+			} finally {
+				$pool.Dispose()
 			}
-			
-			# Attempt to collect audit directory logs
-			try {
-				$auditLogs = @(Get-MgAuditLogDirectoryAudit -All -Filter "activityDateTime ge $entraActivityStartFilter" -ErrorAction Stop)
-				$auditLogFileName = "${timestampFormat}_AzureAuditLogs_Tenant.csv"
-				$auditLogFilePath = Join-Path $azureLogsPath $auditLogFileName
-				$messages += Export-M365CollectionData -Data ($auditLogs | ForEach-Object { Convert-GraphDirectoryAuditLog -LogEntry $_ }) -CsvPath $auditLogFilePath -EmptyMessage "No Entra directory audit logs were returned. Directory audit logs require AuditLog.Read.All and a supported Entra role such as Reports Reader or Security Reader."
-			} catch {
-				$errorMessage = "Failed to collect Entra directory audit logs: $($_.Exception.Message)"
-				Write-M365CollectionNotice -Path (Join-Path $azureLogsPath "$($timestampFormat)_AzureAuditLogs_Error.txt") -Message $errorMessage
-				$messages += $errorMessage
-			}
-
+			if ($gate.Exhausted) { $messages += 'Azure export failed: Persistent throttling stopped collection. Rerun Azure Logs for any incomplete or remaining reports.' }
 			return ($messages -join "`r`n")
 		}
 
@@ -7201,15 +7604,7 @@ function Start-NamedPipeServer {
 			)
 		
 			$m365InfoPath = Join-Path $currentcasedirectory "M365Evidence\M365Info"
-			$graphAvailable = $true
-			$graphConnectionError = $null
-			try {
-				Ensure-GraphConnection | Out-Null
-			} catch {
-				$graphAvailable = $false
-				$graphConnectionError = $_.Exception.Message
-			}
-			
+
 			# Check if the M365Info directory exists, and if not, create it
 			if (!(Test-Path $m365InfoPath)) {
 				New-Item -ItemType Directory -Path $m365InfoPath | Out-Null
@@ -7219,33 +7614,17 @@ function Start-NamedPipeServer {
 			$casMailboxFile = Join-Path $m365InfoPath "$(Get-Date -Format 'yyyyMMdd_HHmmss')_CasMailbox.csv"
 			$MailboxFile = Join-Path $m365InfoPath "$(Get-Date -Format 'yyyyMMdd_HHmmss')_Mailbox.csv"
 			$MailboxPermissionsFile = Join-Path $m365InfoPath "$(Get-Date -Format 'yyyyMMdd_HHmmss')_MailboxPermissions.csv"
-			$GraphUsersFile = Join-Path $m365InfoPath "$(Get-Date -Format 'yyyyMMdd_HHmmss')_GraphUsers.csv"
-			$OrganizationFile = Join-Path $m365InfoPath "$(Get-Date -Format 'yyyyMMdd_HHmmss')_Organization.csv"
-		
+
 			$messages = @()
 			$mailboxes = @(Get-Mailbox -ResultSize Unlimited)
-			if (-not $graphAvailable) {
-				$messages += "Microsoft Graph is not connected for M365 info collection: $graphConnectionError"
-			}
+
 			Get-AdminAuditLogConfig | Export-Csv $AdminAuditLogConfig -NoTypeInformation
 			$messages += "Saved admin audit configuration to $AdminAuditLogConfig"
 			Get-CasMailbox -ResultSize unlimited | Export-Csv $casMailboxFile -NoTypeInformation
 			$messages += "Saved CAS mailbox inventory to $casMailboxFile"
 			$mailboxes | Export-Csv $MailboxFile -NoTypeInformation
 			$messages += "Saved mailbox inventory to $MailboxFile"
-			if ($graphAvailable) {
-				try {
-					$organization = @(Get-MgOrganization -ErrorAction Stop)
-					$messages += Export-M365CollectionData -Data $organization -CsvPath $OrganizationFile -EmptyMessage "No Microsoft Graph organization data was returned. Verify Graph consent and Entra directory read access."
-				} catch {
-					$errorMessage = "Failed to collect organization data from Microsoft Graph: $($_.Exception.Message)"
-					Write-M365CollectionNotice -Path ([System.IO.Path]::ChangeExtension($OrganizationFile, ".txt")) -Message $errorMessage
-					$messages += $errorMessage
-				}
-			} else {
-				Write-M365CollectionNotice -Path ([System.IO.Path]::ChangeExtension($OrganizationFile, ".txt")) -Message "Skipped Microsoft Graph organization export because Graph was not connected. $graphConnectionError"
-			}
-		
+
 			$mailboxPermissions = @()
 		
 			foreach ($mailbox in $mailboxes) {
@@ -7256,20 +7635,40 @@ function Start-NamedPipeServer {
 			$mailboxPermissions | Export-Csv $MailboxPermissionsFile -NoTypeInformation
 			$messages += "Saved mailbox permissions to $MailboxPermissionsFile"
 		
-			# Export Graph user inventory instead of legacy MSOnline users.
-			if ($graphAvailable) {
-				try {
-					$graphUsers = @(Get-MgUser -All -Property "Id,DisplayName,UserPrincipalName,Mail,JobTitle,Department,CompanyName,AccountEnabled,CreatedDateTime,LastPasswordChangeDateTime,UserType" -ErrorAction Stop)
-					$messages += Export-M365CollectionData -Data ($graphUsers | Select-Object Id, DisplayName, UserPrincipalName, Mail, JobTitle, Department, CompanyName, AccountEnabled, CreatedDateTime, LastPasswordChangeDateTime, UserType) -CsvPath $GraphUsersFile -EmptyMessage "No Microsoft Graph user records were returned. Verify Graph consent for User.Read.All and the signed-in account's directory access."
-				} catch {
-					$errorMessage = "Failed to collect Microsoft Graph users: $($_.Exception.Message)"
-					Write-M365CollectionNotice -Path ([System.IO.Path]::ChangeExtension($GraphUsersFile, ".txt")) -Message $errorMessage
-					$messages += $errorMessage
+			try {
+				$messages += Invoke-EchoGraphWorker "Graph-Inventory;$m365InfoPath"
+			} catch {
+				$messages += "Skipped Graph inventory. $($_.Exception.Message)"
+				foreach ($name in 'Organization','GraphUsers') {
+					Write-M365CollectionNotice -Path (Join-Path $m365InfoPath "$(Get-Date -Format 'yyyyMMdd_HHmmss')_$name.txt") -Message $messages[-1]
 				}
-			} else {
-				Write-M365CollectionNotice -Path ([System.IO.Path]::ChangeExtension($GraphUsersFile, ".txt")) -Message "Skipped Microsoft Graph user export because Graph was not connected. $graphConnectionError"
 			}
 		
+			return ($messages -join "`r`n")
+		}
+
+		function Export-EchoGraphInventory {
+			param([string]$m365InfoPath)
+			Ensure-GraphConnection | Out-Null
+			$messages = @()
+			$GraphUsersFile = Join-Path $m365InfoPath "$(Get-Date -Format 'yyyyMMdd_HHmmss')_GraphUsers.csv"
+			$OrganizationFile = Join-Path $m365InfoPath "$(Get-Date -Format 'yyyyMMdd_HHmmss')_Organization.csv"
+			try {
+				$organization = @(Get-MgOrganization -ErrorAction Stop)
+				$messages += Export-M365CollectionData -Data $organization -CsvPath $OrganizationFile -EmptyMessage "No Microsoft Graph organization data was returned. Verify Graph consent and Entra directory read access."
+			} catch {
+				$errorMessage = "Failed to collect organization data from Microsoft Graph: $($_.Exception.Message)"
+				Write-M365CollectionNotice -Path ([System.IO.Path]::ChangeExtension($OrganizationFile, ".txt")) -Message $errorMessage
+				$messages += $errorMessage
+			}
+			try {
+				$graphUsers = @(Get-MgUser -All -Property "Id,DisplayName,UserPrincipalName,Mail,JobTitle,Department,CompanyName,AccountEnabled,CreatedDateTime,LastPasswordChangeDateTime,UserType" -ErrorAction Stop)
+				$messages += Export-M365CollectionData -Data ($graphUsers | Select-Object Id, DisplayName, UserPrincipalName, Mail, JobTitle, Department, CompanyName, AccountEnabled, CreatedDateTime, LastPasswordChangeDateTime, UserType) -CsvPath $GraphUsersFile -EmptyMessage "No Microsoft Graph user records were returned. Verify Graph consent for User.Read.All and the signed-in account's directory access."
+			} catch {
+				$errorMessage = "Failed to collect Microsoft Graph users: $($_.Exception.Message)"
+				Write-M365CollectionNotice -Path ([System.IO.Path]::ChangeExtension($GraphUsersFile, ".txt")) -Message $errorMessage
+				$messages += $errorMessage
+			}
 			return ($messages -join "`r`n")
 		}
 			
@@ -7280,6 +7679,9 @@ function Start-NamedPipeServer {
 				[string]$usernamesFilePath
 			)
 		
+			if (-not $GraphOnly) {
+				return ((Invoke-EchoGraphWorker "Collect-LastPasswordChange;$Scope;$currentcasedirectory;$usernamesFilePath") -join "`r`n")
+			}
 			# Create LastPasswordChange subdirectory under M365Evidence folder
 			$lastPasswordChangePath = Join-Path $currentcasedirectory "M365Evidence\LastPasswordChange"
 			if (!(Test-Path $lastPasswordChangePath)) {
@@ -7368,7 +7770,15 @@ function Start-NamedPipeServer {
                 [System.IO.Pipes.PipeOptions]::Asynchronous
             )
             Write-Host "Waiting for client connection..."
-            $pipeServer.WaitForConnection()
+            # Allow Stop-Job to interrupt an idle worker during reconnect or exit.
+            $pendingConnection = $pipeServer.BeginWaitForConnection($null, $null)
+            try {
+                while (-not $pendingConnection.AsyncWaitHandle.WaitOne(250)) { }
+                $pipeServer.EndWaitForConnection($pendingConnection)
+            } finally {
+                $pendingConnection.AsyncWaitHandle.Dispose()
+                if (-not $pipeServer.IsConnected) { $pipeServer.Dispose() }
+            }
             Write-Host "Client connected."
 
             $reader = New-Object System.IO.StreamReader($pipeServer)
@@ -7384,9 +7794,29 @@ function Start-NamedPipeServer {
                         try {
                             $requestParts = $line -split ";"
                             $functionName = $requestParts[0]
+                            $graphCommands = @('Connect-Graph','Test-Graph','Graph-Status','Graph-Inventory')
+                            if ($GraphOnly -and $functionName -notin ($graphCommands + @('Collect-AzureLogs','Collect-LastPasswordChange','shutdown-server'))) {
+                                throw 'Exchange commands require the Exchange worker.'
+                            }
+                            if (-not $GraphOnly -and $functionName -in $graphCommands) {
+                                throw 'Graph commands require the Graph worker.'
+                            }
                             $params = $requestParts[1..($requestParts.Length - 1)]
         
                             switch ($functionName) {
+                                'Test-Graph' {
+                                    Ensure-GraphConnection | Out-Null
+                                    $writer.WriteLine('Ready')
+                                }
+                                'Graph-Status' {
+                                    Ensure-GraphConnection | Out-Null
+                                    $tenant = Get-MgOrganization -Top 1 -ErrorAction Stop
+                                    $writer.WriteLine("Connected to Microsoft Graph tenant: $($tenant.DisplayName)")
+                                    $writer.WriteLine("Granted Microsoft Graph scopes: $(((Get-MgContext).Scopes | Sort-Object -Unique) -join ', ')")
+                                }
+                                'Graph-Inventory' {
+                                    $writer.WriteLine((Export-EchoGraphInventory -m365InfoPath $params[0]))
+                                }
                                 "Connect-Client" {
                                     $response = Connect-Client
                                     $writer.WriteLine(($response | Out-String).Trim())
@@ -7428,8 +7858,12 @@ function Start-NamedPipeServer {
 									$writer.WriteLine($response)
 								}
 								"Collect-AzureLogs" {
-									$response = Collect-AzureLogs -Scope $params[0] -currentcasedirectory $params[1] -usernamesFilePath $params[2]
+									$progressWriter = if ($params[3] -eq 'Progress') { $writer }
+									$response = Collect-AzureLogs -Scope $params[0] -currentcasedirectory $params[1] -usernamesFilePath $params[2] -ProgressWriter $progressWriter
 									$writer.WriteLine($response)
+									if ($progressWriter -and $response -and $response -notmatch '(?m)^Azure export failed:') {
+										$writer.WriteLine('AZURE_EXPORT_SUCCESS')
+									}
 								}								
 								"Collect-LastPasswordChange" {
 									$response = Collect-LastPasswordChange -Scope $params[0] -currentcasedirectory $params[1] -usernamesFilePath $params[2]
@@ -7455,11 +7889,9 @@ function Start-NamedPipeServer {
                 Write-Error "Server error: $($_.Exception.Message)"
             } finally {
                 try {
-                    if ($pipeServer.IsConnected) {
-                        $pipeServer.Disconnect()
-                    }
+                    if ($writer) { $writer.Dispose() }
                 } catch {
-                    Write-Host "Error disconnecting pipe: $($_.Exception.Message)"
+                    Write-Host "Error closing writer: $($_.Exception.Message)"
                 }
 
                 if ($reader -ne $null) {
@@ -7467,14 +7899,6 @@ function Start-NamedPipeServer {
                         $reader.Close()
                     } catch {
                         Write-Host "Error closing reader: $($_.Exception.Message)"
-                    }
-                }
-
-                if ($writer -ne $null) {
-                    try {
-                        $writer.Close()
-                    } catch {
-                        Write-Host "Error closing writer: $($_.Exception.Message)"
                     }
                 }
 
@@ -7493,7 +7917,7 @@ function Start-NamedPipeServer {
     }
 
     # Start the PowerShell script block as a background job
-    $job = Start-Job -ScriptBlock $serverScriptBlock -ArgumentList $pipeName
+    $job = Start-Job -ScriptBlock $serverScriptBlock -ArgumentList $pipeName, $GraphOnly.IsPresent -ErrorAction Stop
 
     Write-Host "Named Pipe Server started as a job. Job ID: $($job.Id)"
     return $job
@@ -8171,96 +8595,61 @@ function CollectMessageTraceButton_Click {
 }
 
 function CollectAzureLogsButton_Click {
-    if (-not $Global:M365GraphConnected) {
-        Update-Log "Azure Logs requires Microsoft Graph. Starting the Graph connection; retry the collection after it completes." "M365TextBox"
+    if (-not (Test-M365GraphSession)) {
+        Update-Log 'Retry Azure Logs when Graph sign-in completes.' 'M365TextBox'
         ConnectGraphButton_Click
         return
     }
     if (-not (Test-M365CanStartRequest -RequestedAction "Entra log collection")) {
         return
     }
-    Update-Log "Collecting Azure Logs..." "M365TextBox"
-	$selectedUserOption = $CollectAzureLogsComboBox.SelectedItem.Content.ToString()
-    $timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
-    $jobName = "AzureCollection_$timestamp"
-
-    $scriptBlock = {
-        param(
-			$selectedUserOption,
-			$currentcasedirectory, 
-			$usernamesFilePath,
-			$pipeName
-		)
-
-		function Send-CommandToProcess {
-			param(
-				[string]$pipeName,
-				[string]$commandToSend
-			)
-			$maxRetries = 10
-			$retryDelay = 2 # seconds
-			$retryCount = 0		
-			
-			while ($retryCount -lt $maxRetries) {
-				try {
-					$pipeClient = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut)
-					$pipeClient.Connect(30000)
-		
-					if ($pipeClient.IsConnected) {
-						Write-Host "Connected to server."
-						$streamWriter = New-Object System.IO.StreamWriter($pipeClient)
-						$streamWriter.AutoFlush = $true			
-						$request = ($commandToSend)
-						$streamWriter.WriteLine($request)
-						$streamReader = New-Object System.IO.StreamReader($pipeClient)
-						$responseLines = @()
-						while (($line = $streamReader.ReadLine()) -ne "END_OF_MESSAGE") {
-							if ($line -is [System.Array] -or $line -is [System.Object]) {
-								$line = $line -join "`r`n"
-							}
-							Write-Host "Response from server: $line"
-							if (-not [string]::IsNullOrWhiteSpace($line)) {
-								$responseLines += $line
-							}
-						}
-						$streamWriter.Close()
-						$streamReader.Close()
-						$pipeClient.Close()
-						Write-Host "Message sent, client disconnected."
-						return ($responseLines -join "`r`n")
-					} else {
-						Write-Host "Failed to connect to server. Retrying..."
-						Start-Sleep -Seconds $retryDelay
-						$retryCount++
-					}
-				} catch {
-					Write-Host "Error: $_. Retrying..."
-					Start-Sleep -Seconds $retryDelay
-					$retryCount++
-				}
-			}
-			Write-Host "Failed to connect to server after $maxRetries retries."
-		}
-        # Send command to server and return response
-		# Build the command string with all parameters
-		$command = "Collect-AzureLogs;$selectedUserOption;$currentcasedirectory;$usernamesFilePath"
-		$response = Send-CommandToProcess -pipeName $pipeName -commandToSend $command
-		return $response
+    $scope = [string]$CollectAzureLogsComboBox.SelectedItem.Content
+    $list = $Global:usernamesFilePath
+    if ($scope -eq 'Entire Tenant' -and $list -and (Test-Path -LiteralPath $list) -and
+        (Select-String -LiteralPath $list -Pattern '\S' -Quiet)) {
+        $answer = [System.Windows.MessageBox]::Show($window,
+            'Entire Tenant is selected. This will collect sign-ins and directory audits for everyone. Choose No and select Custom Users to use your user list instead. Continue with Entire Tenant?',
+            'Azure Logs scope', 'YesNo', 'Question', 'No')
+        if ($answer -ne 'Yes') { return }
     }
-    # Start the job and add it to the global job list
-    $job = Start-Job -ScriptBlock $scriptBlock -ArgumentList $selectedUserOption, $global:currentcasedirectory, $global:usernamesFilePath, $Global:pipeName
-    $Global:m365AzureLogsJobs += @{JobObject = $job; JobName = $jobName; DataAdded = $false}
-    
-    # Start the timer if not already running
-    if (-not $m365AzureLogsJobTimer.Enabled) {
-        $m365AzureLogsJobTimer.Start()
+    Update-Log "Collecting Azure Logs for $scope..." 'M365TextBox'
+    $command = "Collect-AzureLogs;$scope;$Global:CurrentCaseDirectory;$list;Progress"
+    # Connect directly to Graph so progress arrives while pages are downloading.
+    $job = Start-Job -ArgumentList "$($Global:pipeName)_Graph", $command -ScriptBlock {
+        param($pipeName, $command)
+        $ErrorActionPreference = 'Stop'
+        $client = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut)
+        try {
+            try { $client.Connect(30000) } catch { throw 'Graph connection timed out. Reconnect Graph.' }
+            $request = New-Object System.IO.StreamWriter($client)
+            $reader = New-Object System.IO.StreamReader($client)
+            $request.WriteLine($command)
+            $request.Flush()
+            $failure = $null
+            $confirmed = $false
+            while ($null -ne ($line = $reader.ReadLine())) {
+                if ($line -eq 'END_OF_MESSAGE') {
+                    if ($failure) { throw $failure }
+                    if (!$confirmed) { throw 'The Graph worker did not confirm Azure export completion.' }
+                    return
+                }
+                if ($line -eq 'AZURE_EXPORT_SUCCESS') { $confirmed = $true; continue }
+                if ($line -match '^(Error:|Error executing request:|Azure export failed:)') { $failure = $line }
+                if ($line) { Write-Output $line }
+            }
+            throw 'Graph worker disconnected before collection finished.'
+        } finally { $client.Dispose() }
+    } -ErrorAction Stop
+    $Global:m365AzureLogsJobs += @{
+        JobObject = $job; JobName = 'Azure Logs'; DataAdded = $false
+        OutputDirectory = Join-Path $Global:CurrentCaseDirectory 'M365Evidence\AzureLogs'
     }
-    Update-Log "Azure Log collection job ($jobName) started." "M365TextBox"
+    $m365AzureLogsJobTimer.Start()
 }
 
 function CollectLastPasswordChangeButton_Click {
-    if (-not $Global:M365GraphConnected) {
-        Update-Log "Last Password Change requires Microsoft Graph. Starting the Graph connection; retry the collection after it completes." "M365TextBox"
+    if (-not (Test-M365GraphSession)) {
+        Update-Log 'Retry Last Password Change when Graph sign-in completes.' 'M365TextBox'
         ConnectGraphButton_Click
         return
     }
@@ -12089,6 +12478,7 @@ function Exit-Program {
     [System.Windows.MessageBox]::Show("Exiting Evidence Processing...")
 
     # Send shutdown command to the server
+    Stop-M365GraphWorker
     if ($Global:PipeServerJob) {
 		Send-CommandToProcess -pipeName $Global:pipeName -commandToSend "shutdown-server" 
         Stop-Job -Job $Global:PipeServerJob -Force

@@ -249,6 +249,7 @@ function Exit-Program {
     [System.Windows.MessageBox]::Show("Exiting Evidence Processing...")
 
     # Send shutdown command to the server
+    Stop-M365GraphWorker
     if ($Global:PipeServerJob) {
 		Send-CommandToProcess -pipeName $Global:pipeName -commandToSend "shutdown-server" 
         Stop-Job -Job $Global:PipeServerJob -Force
